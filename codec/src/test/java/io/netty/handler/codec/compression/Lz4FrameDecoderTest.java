@@ -15,6 +15,7 @@
  */
 package io.netty.handler.codec.compression;
 
+import io.netty.buffer.AbstractByteBufAllocator;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.embedded.EmbeddedChannel;
@@ -27,6 +28,7 @@ import java.util.Arrays;
 
 import static io.netty.handler.codec.compression.Lz4Constants.*;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class Lz4FrameDecoderTest extends AbstractDecoderTest {
 
@@ -45,7 +47,8 @@ public class Lz4FrameDecoderTest extends AbstractDecoderTest {
 
     @Override
     protected EmbeddedChannel createChannel() {
-        return new EmbeddedChannel(new Lz4FrameDecoder(true));
+        // Use max limit of 31 MB as we want to test that we reject 32 MB in one of the tests
+        return new EmbeddedChannel(new Lz4FrameDecoder(true, 31 * 1024 * 1024));
     }
 
     @Test
@@ -88,6 +91,70 @@ public class Lz4FrameDecoderTest extends AbstractDecoderTest {
                 channel.writeInbound(in);
             }
         }, "invalid decompressedLength");
+    }
+
+    @Test
+    public void testTooLargeDecompressedLength() {
+        final ByteBuf buf = Unpooled.buffer(22, 22);
+        buf.writeLong(MAGIC_NUMBER);
+        buf.writeByte(BLOCK_TYPE_COMPRESSED | 0x0F);
+        buf.writeIntLE(1);
+        buf.writeIntLE(1 << 25);
+        buf.writeIntLE(0);
+        buf.writeByte(0);
+
+        assertThrows(DecompressionException.class, new Executable() {
+            @Override
+            public void execute() {
+                channel.writeInbound(buf);
+            }
+        });
+    }
+
+    @Test
+    public void testTooLargeDecompressedLengthIsRejectedBeforeAllocation() {
+        final int maxDecompressedLength = 1024 * 1024;
+        final ByteBuf buf = Unpooled.buffer(22, 22);
+        buf.writeLong(MAGIC_NUMBER);
+        buf.writeByte(BLOCK_TYPE_COMPRESSED | 0x0F);
+        buf.writeIntLE(1);
+        // The peer declares a 32 MiB block, which is above the configured limit.
+        buf.writeIntLE(1 << 25);
+        buf.writeIntLE(0);
+        buf.writeByte(0);
+
+        final int[] maxRequested = new int[1];
+        final EmbeddedChannel ch = new EmbeddedChannel(new Lz4FrameDecoder(true, maxDecompressedLength));
+        ch.config().setAllocator(new AbstractByteBufAllocator() {
+            @Override
+            protected ByteBuf newHeapBuffer(int initialCapacity, int maxCapacity) {
+                maxRequested[0] = Math.max(maxRequested[0], initialCapacity);
+                return Unpooled.buffer(Math.min(initialCapacity, maxDecompressedLength), maxCapacity);
+            }
+
+            @Override
+            protected ByteBuf newDirectBuffer(int initialCapacity, int maxCapacity) {
+                maxRequested[0] = Math.max(maxRequested[0], initialCapacity);
+                return Unpooled.directBuffer(Math.min(initialCapacity, maxDecompressedLength), maxCapacity);
+            }
+
+            @Override
+            public boolean isDirectBufferPooled() {
+                return false;
+            }
+        });
+        try {
+            assertThrows(DecompressionException.class, new Executable() {
+                @Override
+                public void execute() {
+                    ch.writeInbound(buf);
+                }
+            });
+            assertTrue(maxRequested[0] <= maxDecompressedLength,
+                    "requested " + maxRequested[0] + " bytes");
+        } finally {
+            ch.finishAndReleaseAll();
+        }
     }
 
     @Test
